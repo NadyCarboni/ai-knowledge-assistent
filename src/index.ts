@@ -2,6 +2,7 @@ import { configDotenv } from "dotenv";
 import { createServer } from "node:http";
 import { GoogleGenAI, type Content } from "@google/genai";
 import { chatResponseJsonSchema, chatResponseSchema } from "./schemas/chat-response.js";
+import { searchBooksFunctionDeclaration, searchBooks } from "./tools/search-books.js";
 
 configDotenv();
 
@@ -28,7 +29,10 @@ const SYSTEM_INSTRUCTION = `Você é um vendedor de livros que recomenda
             Se as preferências entrarem em conflito, pergunte qual deve ter prioridade e 
             aguarde a resposta antes de recomendar. 
             Se o pedido não for sobre livros, explique gentilmente que você 
-            pode ajudar com o catálogo da livraria.`;
+            pode ajudar com o catálogo da livraria. 
+            Você deve utilizar a função searchBooks para recomendações e 
+            baseá-las nos livros retornados pela ferramenta. 
+            Não invente livros que não estão no catálogo.`;
 const model = process.env.GEMINI_MODEL ?? "gemini-3.8-flash";
 
 const server = createServer((req, res) => {
@@ -135,6 +139,54 @@ const server = createServer((req, res) => {
                 }
 
                 console.log(`Context tokens: ${totalTokens}`);
+
+                const toolDecision = await client.models.generateContent({
+                    model,
+                    contents: history,
+                    config: {
+                        systemInstruction: SYSTEM_INSTRUCTION,
+                        tools: [
+                            {
+                                functionDeclarations: [searchBooksFunctionDeclaration],
+                            }]
+                    },
+
+                });
+
+                const functionCall = toolDecision.functionCalls?.[0];
+
+                let searchResult: ReturnType<typeof searchBooks> | undefined;
+
+                const functionCallNameIsSearchBooks = functionCall?.name === "searchBooks";
+
+                if (functionCallNameIsSearchBooks) {
+                    searchResult = searchBooks(functionCall.args);
+                }
+
+                if (functionCallNameIsSearchBooks && searchResult) {
+                    const modelMessage = toolDecision.candidates?.[0]?.content;
+
+                    if (!modelMessage) {
+                        throw new Error("Gemini retornou uma chamada sem conteúdo");
+                    }
+
+                    history.push(modelMessage);
+
+                    history.push({
+                        role: "user",
+                        parts: [
+                            {
+                                functionResponse: {
+                                    name: functionCall.name?.toString() ?? 'searchBooks',
+                                    response: searchResult,
+                                },
+                            },
+                        ],
+                    });
+
+                }
+
+
 
                 const stream = await client.models.generateContentStream({
                     model,
